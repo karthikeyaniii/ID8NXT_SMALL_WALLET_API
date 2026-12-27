@@ -97,7 +97,15 @@ MIGRATIONS = {
             request    TEXT    NOT NULL
         )""",
     ],
+    2: [
+        # Revoked keys stop authenticating immediately; rows are kept for history.
+        "ALTER TABLE clients ADD COLUMN revoked_at INTEGER",
+    ],
 }
+
+# The admin whose key comes from WALLET_ADMIN_KEY has a fixed id, so changing
+# the variable replaces that admin's key instead of adding a second admin.
+ENV_ADMIN_ID = "cli_" + "0" * 32
 
 
 # --- errors ------------------------------------------------------------------
@@ -408,22 +416,45 @@ class Wallet:
             )
         return client, api_key
 
-    def ensure_client_with_key(self, name, role, api_key):
-        """Register a client with a key chosen by the operator (e.g. from an env var)."""
+    def set_env_admin_key(self, api_key):
+        """Make `api_key` the key of the environment-managed admin.
+
+        Upserts a fixed client id, so rotating WALLET_ADMIN_KEY revokes the
+        previous key rather than leaving it valid alongside the new one.
+        """
         if not isinstance(api_key, str) or len(api_key) < 32:
             raise invalid("an operator-supplied API key must be at least 32 characters")
         with self._transaction() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO clients (id, name, role, api_key_hash, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (new_id("cli"), name, role, hash_api_key(api_key), self._now()),
+                "INSERT INTO clients (id, name, role, api_key_hash, created_at) "
+                "VALUES (?, 'admin (env)', 'admin', ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET api_key_hash = excluded.api_key_hash, "
+                "role = 'admin', revoked_at = NULL",
+                (ENV_ADMIN_ID, hash_api_key(api_key), self._now()),
             )
         return self.authenticate(api_key)
+
+    def revoke_client(self, client_id):
+        """Operator action (CLI): the client's key stops working at once."""
+        with self._transaction() as conn:
+            revoked = conn.execute(
+                "UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (self._now(), client_id),
+            ).rowcount
+            if not revoked:
+                raise not_found("client", client_id)
+            conn.execute(
+                "INSERT INTO audit_log (at, client_id, request_id, action, status, request) "
+                "VALUES (?, 'operator', NULL, 'revoke_client', 200, ?)",
+                (self._now(), json.dumps({"client_id": client_id})),
+            )
 
     def has_admin(self):
         conn = self._connect()
         try:
-            return conn.execute("SELECT 1 FROM clients WHERE role = 'admin'").fetchone() is not None
+            return conn.execute(
+                "SELECT 1 FROM clients WHERE role = 'admin' AND revoked_at IS NULL"
+            ).fetchone() is not None
         finally:
             conn.close()
 
@@ -434,7 +465,8 @@ class Wallet:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT id, name, role FROM clients WHERE api_key_hash = ?", (hash_api_key(api_key),)
+                "SELECT id, name, role FROM clients WHERE api_key_hash = ? AND revoked_at IS NULL",
+                (hash_api_key(api_key),),
             ).fetchone()
         finally:
             conn.close()

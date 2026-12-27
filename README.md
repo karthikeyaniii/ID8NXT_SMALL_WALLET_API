@@ -6,16 +6,16 @@ A wallet service. Accounts hold a balance in paise (integers only, so there are 
 
 ```sh
 python server.py              # serves http://127.0.0.1:8000, data in ./wallet.db
-python -m unittest -v         # 43 tests, about 35s (most of it is the concurrency tests)
+python -m unittest -v         # 49 tests, about 45s (most of it is the concurrency tests)
 ```
 
-On first start the server creates an admin client and prints its API key **once**. Copy it.
+On first start the server creates an admin client and writes its API key to `wallet.db.admin-key`, a file only you can read. The key is never printed, so it doesn't end up in logs.
 
 ## Try it
 
 ```sh
 J='Content-Type: application/json'
-ADMIN=wk_...   # the key printed at startup
+ADMIN=$(cat wallet.db.admin-key)
 
 # Anyone can sign up as a client and get an API key
 ALICE=$(curl -s -H "$J" -XPOST localhost:8000/v1/clients -d '{"name":"alice"}' | python -c "import sys,json;print(json.load(sys.stdin)['api_key'])")
@@ -88,6 +88,7 @@ Each account's `balance` column is a cached total of its entries, updated in the
 
 **Authorization.**
 - Clients authenticate with random 256-bit API keys. Only a SHA-256 hash of each key is stored.
+- `revoke-client` disables a key at once. The admin set through `WALLET_ADMIN_KEY` has a fixed id, so changing the variable replaces the old key instead of leaving it valid.
 - A client can only read and spend from accounts it owns. Admins can read any account, but can't spend from accounts they don't own; they fix mistakes with reversals.
 - Only admins can deposit, because deposits create money in the system.
 - Ids are random UUIDs (`acc_…`, `txn_…`), not 1, 2, 3.
@@ -99,8 +100,11 @@ Each account's `balance` column is a cached total of its entries, updated in the
 **Schema migrations.** Migrations are numbered and recorded in `schema_migrations`, and are applied when the database opens. A migration that is half-applied rolls back.
 
 **Hardening at the HTTP layer:**
-- A per-client token-bucket rate limit. Unauthenticated calls and failed logins share a per-IP limit, which slows down key guessing.
-- At most 64 requests are handled at once, and each request has a 10-second timeout.
+- Token-bucket rate limits. Every request counts against its IP address, and authenticated requests also count against the client, so creating more keys from one IP doesn't buy more requests. Signups have a separate, smaller budget of 20 per hour per IP. Failed logins count against the IP, which slows down key guessing.
+- Connection limits:
+  - At most 64 connections are handled at once, and at most 16 from one IP.
+  - When every slot is busy, new connections are closed rather than queued.
+  - Each connection has a 30-second deadline covering the TLS handshake, headers and body. This stops clients that send one byte at a time.
 - Bodies are capped at 64 KB, and malformed `Content-Length` values are rejected.
 - `Host`/`Origin` allowlist, JSON-only POSTs, and `Cache-Control: no-store` / `nosniff` headers.
 - Optional TLS 1.2+, with HSTS.
@@ -112,20 +116,23 @@ Each account's `balance` column is a cached total of its entries, updated in the
 |---|---|---|
 | `PORT`, `HOST` | `8000`, `127.0.0.1` | |
 | `WALLET_DB` or `--db` | `wallet.db` | |
-| `WALLET_ADMIN_KEY` | (none) | Register a fixed admin key of 32 or more characters instead of printing a generated one. |
+| `WALLET_ADMIN_KEY` | (none) | The admin key, at least 32 characters. Use this instead of the generated key file. Changing it replaces the old key. |
 | `ALLOWED_HOSTS` | (none) | Extra hostnames to serve besides localhost, comma-separated. |
 | `TLS_CERT_FILE`, `TLS_KEY_FILE` | (none) | Serve HTTPS. |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST` | `600`, `100` | |
-| `MAX_WORKERS` | `64` | The most requests handled at once. |
+| `SIGNUPS_PER_HOUR` | `20` | Per IP. |
+| `MAX_WORKERS`, `MAX_CONNECTIONS_PER_IP` | `64`, `16` | |
+| `CONNECTION_DEADLINE_SECONDS` | `30` | |
 
 ```sh
 python server.py create-client ops --admin     # make another admin key
+python server.py revoke-client cli_...         # disable a key immediately
 python server.py backup backups/wallet-copy.db # consistent copy, safe while the server runs
 ```
 
 ## How I checked it
 
-- **43 tests:**
+- **49 tests:**
   - The two the brief asks for: a transfer that works and a transfer that's refused.
   - Authorization rules.
   - The double-entry invariants, including detecting a balance edited outside the API.
@@ -133,7 +140,9 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
   - Idempotency, including per-client scoping, expiry with a fake clock, and 20 threads sending the same key at once.
   - The audit log.
   - Concurrency: 16 threads × 100 random transfers keep money conserved and the ledger reconciled. In another test, 50 threads race to drain an account and exactly 10 succeed.
-  - Restart, migrations, backup and the rate limiter.
+  - Restart, migrations, backup, and key revocation and rotation.
+  - Rate limits, including the per-IP budget shared across keys and the signup budget.
+  - Connection limits, including the per-IP cap and slow clients being cut off at the deadline.
   - HTTP end to end, including over real TLS.
 - **Checking the tests catch bugs:** I broke copies of the code four ways and confirmed tests failed each time:
   - no overdraft check;
@@ -149,7 +158,8 @@ These are infrastructure jobs, not code. I left them out on purpose, because the
 - **Row-level locking.** SQLite has one writer, so transfers between unrelated accounts still wait for each other. The next step is Postgres with `SELECT … FOR UPDATE` on just the two accounts, always locked in id order to avoid deadlocks.
 - **High availability.** That means replication, failover, and backups on a schedule. `backup` is the building block; scheduling it and storing copies off the machine belongs to the platform.
 - **A production web server.** `http.server` from the standard library, with the limits above, is fine for this. Real traffic should run behind a reverse proxy or a WSGI/ASGI server that terminates TLS and absorbs slow clients.
-- **Key management.** There's no rotation or revocation of API keys. A real system would use OAuth, or keys with scopes and expiry.
+- **Key management.** Keys can be revoked, and rotated by revoking one and creating another. They don't expire, though, and have no scopes. A real system would use OAuth, or keys with scopes and expiry.
+- **Edge protection.** Per-IP limits don't stop an attack spread across many IP addresses. That needs a CDN or load balancer in front.
 
 ## What I'd change
 

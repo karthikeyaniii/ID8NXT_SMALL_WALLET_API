@@ -5,11 +5,13 @@ import json
 import os
 import random
 import shutil
+import socket
 import sqlite3
 import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -165,6 +167,24 @@ class AuthorizationTests(WalletTestCase):
         stored = [r[0] for r in conn.execute("SELECT api_key_hash FROM clients")]
         conn.close()
         self.assertNotIn(key, stored)  # only a hash is kept
+
+    def test_revoked_keys_stop_working(self):
+        client, key = self.wallet.create_client("mallory")
+        self.wallet.revoke_client(client["id"])
+        self.assertIsNone(self.wallet.authenticate(key))
+        self.assertRefused(404, "client_not_found", lambda: self.wallet.revoke_client(client["id"]))
+
+        self.wallet.revoke_client(self.admin["id"])
+        self.assertFalse(self.wallet.has_admin())  # server start will bootstrap a new one
+
+    def test_rotating_the_env_admin_key_replaces_the_old_one(self):
+        old, new = "a" * 40, "b" * 40
+        first = self.wallet.set_env_admin_key(old)
+        second = self.wallet.set_env_admin_key(new)
+        self.assertEqual(first["id"], second["id"])  # same admin, new key
+        self.assertIsNone(self.wallet.authenticate(old))
+        self.assertEqual(self.wallet.authenticate(new)["role"], "admin")
+        self.assertRefused(400, "invalid_request", lambda: self.wallet.set_env_admin_key("short"))
 
 
 class LedgerTests(WalletTestCase):
@@ -402,7 +422,7 @@ class PersistenceTests(WalletTestCase):
         conn = sqlite3.connect(self.db_path)
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations")]
         conn.close()
-        self.assertEqual(versions, [1])
+        self.assertEqual(versions, [1, 2])
 
     def test_unversioned_database_is_refused_clearly(self):
         old = os.path.join(self._tmp.name, "old.db")
@@ -580,6 +600,53 @@ class HttpRateLimitTests(HttpTestCase):
         status, err, headers = self.request("GET", "/health")
         self.assertEqual((status, err["error"]["code"]), (429, "rate_limited"))
         self.assertGreaterEqual(int(headers["Retry-After"]), 1)
+
+    def test_extra_keys_from_one_ip_do_not_buy_more_requests(self):
+        keys = [self.signup("a"), self.signup("b")]  # 2 of the IP's 3 tokens
+        self.assertEqual(self.request("GET", "/health", key=keys[0])[0], 200)  # the 3rd
+        # A fresh client has its own budget, but the shared IP budget is spent.
+        self.assertEqual(self.request("POST", "/v1/accounts", {}, key=keys[1])[0], 429)
+
+
+class HttpSignupLimitTests(HttpTestCase):
+    def test_signups_have_a_small_separate_budget(self):
+        statuses = [self.request("POST", "/v1/clients", {"name": f"c{i}"})[0] for i in range(6)]
+        self.assertEqual(statuses, [201] * 5 + [429])
+        self.assertEqual(self.request("GET", "/health")[0], 200)  # other routes unaffected
+
+
+class HttpConnectionLimitTests(HttpTestCase):
+    server_options = {"max_per_ip": 2, "deadline": 1}
+
+    def connect(self):
+        return socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5)
+
+    def test_one_ip_cannot_hold_every_slot(self):
+        idle = [self.connect(), self.connect()]  # hold both of this IP's slots
+        time.sleep(0.2)
+        third = self.connect()
+        third.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        try:
+            reply = third.recv(100)
+        except ConnectionError:
+            reply = b""
+        self.assertEqual(reply, b"")  # closed without being served
+        for s in idle + [third]:
+            s.close()
+
+    def test_slow_clients_are_cut_off_at_the_deadline(self):
+        slow = self.connect()
+        slow.sendall(b"GET /health HTTP/1.1\r\n")  # start a request, never finish it
+        started = time.monotonic()
+        try:
+            reply = slow.recv(100)
+        except ConnectionError:
+            reply = b""
+        self.assertEqual(reply, b"")
+        self.assertLess(time.monotonic() - started, 4)  # the deadline (1s), not the 10s read timeout
+        slow.close()
+        time.sleep(0.2)
+        self.assertEqual(self.request("GET", "/health")[0], 200)  # its slots were given back
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl is needed to make a test certificate")

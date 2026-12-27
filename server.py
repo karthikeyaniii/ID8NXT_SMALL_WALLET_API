@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import sys
 import threading
@@ -202,6 +203,7 @@ class WalletHandler(BaseHTTPRequestHandler):
     wallet = None
     allowed_hosts = frozenset()
     limiter = None
+    signup_limiter = None
     metrics = None
     tls = False
 
@@ -227,10 +229,16 @@ class WalletHandler(BaseHTTPRequestHandler):
 
             if needs_auth:
                 client = self._authenticate()
-            # Unauthenticated calls (including failed logins) share a per-IP
-            # budget, which also slows down anyone guessing API keys.
-            bucket = f"client:{client['id']}" if client else f"ip:{self.client_address[0]}"
-            allowed, retry_after = self.limiter.allow(bucket)
+            # Every request is charged to its IP, and authenticated ones to the
+            # client too; both must allow it. So minting many keys from one IP
+            # doesn't buy more requests, and failed logins slow key guessing.
+            # Signups have their own much smaller budget.
+            ip = self.client_address[0]
+            allowed, retry_after = self.limiter.allow(f"ip:{ip}")
+            if allowed and client:
+                allowed, retry_after = self.limiter.allow(f"client:{client['id']}")
+            if allowed and route_name == "create_client":
+                allowed, retry_after = self.signup_limiter.allow(f"ip:{ip}")
             if not allowed:
                 headers["Retry-After"] = str(retry_after)
                 raise WalletError(429, "rate_limited", "too many requests; slow down", stored=False)
@@ -338,31 +346,72 @@ class WalletHandler(BaseHTTPRequestHandler):
 
 
 class WalletHTTPServer(ThreadingHTTPServer):
-    """A threaded server that runs at most `max_workers` requests at once.
+    """A threaded server with hard limits on connections.
 
-    When every slot is busy, the accept loop waits and new connections queue
-    in the OS backlog, instead of each one getting a new thread.
+    - At most `max_workers` connections are handled at once. When all slots
+      are busy for a second, a new connection is closed instead of queued.
+    - At most `max_per_ip` of those slots can belong to one IP, so one client
+      can't take them all.
+    - Each connection has an absolute `deadline` covering the TLS handshake,
+      headers and body. The per-read timeout alone doesn't stop a client that
+      sends one byte every few seconds.
     """
 
     daemon_threads = True
 
-    def __init__(self, address, handler, max_workers):
+    def __init__(self, address, handler, max_workers, max_per_ip, deadline):
         self._slots = threading.BoundedSemaphore(max_workers)
+        self._per_ip = {}
+        self._per_ip_lock = threading.Lock()
+        self.max_per_ip = max_per_ip
+        self.deadline = deadline
         super().__init__(address, handler)
 
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], OSError):
+            return  # the client went away, or we cut it off at the deadline
+        access_log.exception("error on connection from %s", client_address[0])
+
+    def _release_ip(self, ip):
+        with self._per_ip_lock:
+            self._per_ip[ip] -= 1
+            if not self._per_ip[ip]:
+                del self._per_ip[ip]
+
     def process_request(self, request, client_address):
-        self._slots.acquire()
+        ip = client_address[0]
+        with self._per_ip_lock:
+            if self._per_ip.get(ip, 0) >= self.max_per_ip:
+                self.shutdown_request(request)
+                return
+            self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+        if not self._slots.acquire(timeout=1):
+            self._release_ip(ip)
+            self.shutdown_request(request)
+            return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self._slots.release()
+            self._release_ip(ip)
             raise
 
     def process_request_thread(self, request, client_address):
+        def cut_off():
+            try:
+                request.shutdown(socket.SHUT_RDWR)  # unblocks any pending read
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.deadline, cut_off)
+        timer.daemon = True
+        timer.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            timer.cancel()
             self._slots.release()
+            self._release_ip(client_address[0])
 
 
 def make_server(
@@ -372,7 +421,10 @@ def make_server(
     allowed_hosts=(),
     rate_per_minute=600,
     burst=100,
+    signups_per_hour=20,
     max_workers=64,
+    max_per_ip=16,
+    deadline=30,
     tls_cert=None,
     tls_key=None,
 ):
@@ -382,10 +434,11 @@ def make_server(
         "wallet": wallet,
         "allowed_hosts": frozenset(allowed),
         "limiter": RateLimiter(rate_per_minute, burst),
+        "signup_limiter": RateLimiter(signups_per_hour / 60.0, burst=5),
         "metrics": Metrics(),
         "tls": bool(tls_cert),
     })
-    server = WalletHTTPServer((host, port), handler, max_workers)
+    server = WalletHTTPServer((host, port), handler, max_workers, max_per_ip, deadline)
     if tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -409,6 +462,26 @@ def _purge_loop(wallet, stop, interval=3600):
             access_log.exception("idempotency purge failed")
 
 
+def write_bootstrap_admin_key(wallet, db_path):
+    """Create the first admin and put its key in a new owner-only file.
+
+    The key never goes to stdout, where it would end up in log collectors.
+    O_EXCL refuses to overwrite an existing file (or follow a planted symlink).
+    """
+    key_path = db_path + ".admin-key"
+    try:
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise SystemExit(
+            f"{key_path} exists but the database has no active admin. "
+            "Remove the file, or set WALLET_ADMIN_KEY."
+        )
+    client, key = wallet.create_client("admin", "admin")
+    with os.fdopen(fd, "w") as f:
+        f.write(key + "\n")
+    return key_path
+
+
 def serve(db_path):
     env = os.environ
     server = make_server(
@@ -419,7 +492,10 @@ def serve(db_path):
         allowed_hosts=env.get("ALLOWED_HOSTS", "").split(","),
         rate_per_minute=int(env.get("RATE_LIMIT_PER_MINUTE", "600")),
         burst=int(env.get("RATE_LIMIT_BURST", "100")),
+        signups_per_hour=int(env.get("SIGNUPS_PER_HOUR", "20")),
         max_workers=int(env.get("MAX_WORKERS", "64")),
+        max_per_ip=int(env.get("MAX_CONNECTIONS_PER_IP", "16")),
+        deadline=int(env.get("CONNECTION_DEADLINE_SECONDS", "30")),
         tls_cert=env.get("TLS_CERT_FILE"),
         tls_key=env.get("TLS_KEY_FILE"),
     )
@@ -427,10 +503,10 @@ def serve(db_path):
 
     admin_key = env.get("WALLET_ADMIN_KEY")
     if admin_key:
-        wallet.ensure_client_with_key("admin", "admin", admin_key)
+        wallet.set_env_admin_key(admin_key)
     elif not wallet.has_admin():
-        _, key = wallet.create_client("admin", "admin")
-        print(f"Created an admin client. Its API key is shown only once:\n\n  {key}\n", flush=True)
+        key_path = write_bootstrap_admin_key(wallet, db_path)
+        print(f"Created an admin client. Its API key is in {key_path} (readable only by you).", flush=True)
 
     stop = threading.Event()
     threading.Thread(target=_purge_loop, args=(wallet, stop), daemon=True).start()
@@ -454,6 +530,8 @@ def main(argv=None):
     create = commands.add_parser("create-client", help="create an API client and print its key")
     create.add_argument("name")
     create.add_argument("--admin", action="store_true", help="give the client the admin role")
+    revoke = commands.add_parser("revoke-client", help="disable a client's API key immediately")
+    revoke.add_argument("client_id")
     backup = commands.add_parser("backup", help="write a consistent copy of the database")
     backup.add_argument("dest")
     args = parser.parse_args(argv)
@@ -464,6 +542,9 @@ def main(argv=None):
     elif args.command == "create-client":
         client, key = Wallet(args.db).create_client(args.name, "admin" if args.admin else "user")
         print(json.dumps({"client": client, "api_key": key}, indent=2))
+    elif args.command == "revoke-client":
+        Wallet(args.db).revoke_client(args.client_id)
+        print(f"revoked {args.client_id}")
     elif args.command == "backup":
         Wallet(args.db).backup(args.dest)
         print(f"backed up {args.db} to {args.dest}")
