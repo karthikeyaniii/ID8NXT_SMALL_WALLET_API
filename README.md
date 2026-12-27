@@ -1,68 +1,156 @@
 # Small Wallet API
 
-A small wallet service. Accounts hold a balance in paise (integers only, so there are no rounding errors), and money moves between them. It uses only the Python 3.10+ standard library and SQLite, so there is nothing to install.
+A wallet service. Accounts hold a balance in paise (integers only, so there are no rounding errors), and money moves between them. It uses only the Python 3.10+ standard library and SQLite, so there is nothing to install.
 
 ## Run it
 
 ```sh
 python server.py              # serves http://127.0.0.1:8000, data in ./wallet.db
-python -m unittest -v         # runs the tests (about 30s, mostly the concurrency tests)
+python -m unittest -v         # 43 tests, about 35s (most of it is the concurrency tests)
 ```
 
-You can set `PORT`, `HOST` and `WALLET_DB` to change the port, host and database file. The server only answers requests addressed to `localhost` or `127.0.0.1`. To serve another hostname, list it in `ALLOWED_HOSTS` (comma-separated), for example when deploying.
+On first start the server creates an admin client and prints its API key **once**. Copy it.
+
+## Try it
+
+```sh
+J='Content-Type: application/json'
+ADMIN=wk_...   # the key printed at startup
+
+# Anyone can sign up as a client and get an API key
+ALICE=$(curl -s -H "$J" -XPOST localhost:8000/v1/clients -d '{"name":"alice"}' | python -c "import sys,json;print(json.load(sys.stdin)['api_key'])")
+BOB=$(curl -s -H "$J" -XPOST localhost:8000/v1/clients -d '{"name":"bob"}' | python -c "import sys,json;print(json.load(sys.stdin)['api_key'])")
+
+curl -H "$J" -H "Authorization: Bearer $ALICE" -XPOST localhost:8000/v1/accounts -d '{"name":"Savings"}'
+curl -H "$J" -H "Authorization: Bearer $BOB"   -XPOST localhost:8000/v1/accounts -d '{}'
+# Use the account ids returned above (acc_...)
+curl -H "$J" -H "Authorization: Bearer $ADMIN" -XPOST localhost:8000/v1/accounts/acc_ALICE/deposits -d '{"amount":10000}'
+curl -H "$J" -H "Authorization: Bearer $ALICE" -H 'Idempotency-Key: pay-1' -XPOST localhost:8000/v1/transfers \
+     -d '{"from_account_id":"acc_ALICE","to_account_id":"acc_BOB","amount":2500}'
+curl -H "Authorization: Bearer $ALICE" localhost:8000/v1/accounts/acc_ALICE
+```
 
 ## API
 
-| Method | Path | Body | Success |
+Every route except `/health` and `POST /v1/clients` needs `Authorization: Bearer <api key>`. POST bodies must be JSON.
+
+| Method | Path | Who | What |
 |---|---|---|---|
-| POST | `/accounts` | `{"name": "Asha"}` (optional) | `201` `{"id", "name", "balance"}` |
-| GET | `/accounts/{id}` | | `200` `{"id", "name", "balance"}` |
-| POST | `/accounts/{id}/deposits` | `{"amount": 5000}` | `201` `{"id", "account_id", "amount", "balance"}` |
-| POST | `/transfers` | `{"from_account_id": 1, "to_account_id": 2, "amount": 2500}` | `201` `{"id", "from_account_id", "to_account_id", "amount"}` |
+| POST | `/v1/clients` | anyone | Sign up. Returns `{"client", "api_key"}`. The key is shown only once. |
+| POST | `/v1/accounts` | any client | `{"name"?, "currency"?}`. The currency defaults to INR. The caller becomes the owner. |
+| GET | `/v1/accounts/{id}` | owner, admin | The account and its balance. |
+| GET | `/v1/accounts/{id}/transactions?limit=&cursor=` | owner, admin | History, newest first. Pass `next_cursor` back to get the next page. |
+| POST | `/v1/accounts/{id}/deposits` | **admin** | `{"amount"}`: money arriving from outside. |
+| POST | `/v1/transfers` | owner of the source account | `{"from_account_id", "to_account_id", "amount"}` |
+| GET | `/v1/transactions/{id}` | the parties, admin | The transaction, its entries, and what reversed it, if anything. |
+| POST | `/v1/transactions/{id}/reversal` | **admin** | Undo a deposit or transfer by posting its exact opposite. |
+| GET | `/v1/admin/reconciliation` | **admin** | Checks the ledger's invariants. See below. |
+| GET | `/metrics` | **admin** | Prometheus-format request counts and latency. |
+| GET | `/health` | anyone | Liveness check. |
+
+Any POST may send an `Idempotency-Key` header. Every response carries an `X-Request-Id` header: the one you sent, or a new one.
 
 Every error has the form `{"error": {"code", "message"}}`:
 
-- `400 invalid_request`: the amount isn't a positive integer, is over 10^12, or the transfer is to the same account.
-- `404 account_not_found`: one of the accounts doesn't exist.
-- `409 insufficient_funds`: the transfer would take the balance below zero. Nothing moves.
-- `422 idempotency_key_reused`: the key was already used for a different request.
-- `415 unsupported_media_type`: a POST without `Content-Type: application/json`. This stops other websites from sending cross-site form posts to a server running on your machine.
-- `403 forbidden_host`: the `Host` or `Origin` header names a hostname not on the allowlist. This blocks DNS rebinding, where a malicious site makes your browser treat it as `localhost`.
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | Bad amount (not a positive integer, or over 10^12), bad id, a transfer to the same account, or bad JSON. |
+| 401 | `unauthenticated` | The API key is missing or wrong. |
+| 403 | `forbidden` | The route needs an admin. |
+| 403 | `forbidden_host` | The `Host` or `Origin` header isn't on the allowlist. This blocks DNS rebinding. |
+| 404 | `account_not_found`, `transaction_not_found` | It doesn't exist, **or you aren't allowed to see it**. Never 403, so nobody can probe which ids exist. |
+| 405 | `method_not_allowed` | |
+| 409 | `insufficient_funds` | The transfer or reversal would take a balance below zero. Nothing moves. |
+| 409 | `already_reversed` | |
+| 415 | `unsupported_media_type` | A POST that isn't JSON. This stops cross-site form posts. |
+| 422 | `currency_mismatch`, `balance_limit_exceeded`, `cannot_reverse`, `idempotency_key_reused` | |
+| 429 | `rate_limited` | Too many requests. Wait for the number of seconds in `Retry-After`. |
+
+## Design
+
+The code is in three files:
+- **[wallet.py](wallet.py):** all the rules, including who may do what. Every caller gets the same checks.
+- **[server.py](server.py):** transport only. Routing, authentication, rate limits, logs, metrics and TLS.
+- **[test_wallet.py](test_wallet.py):** the tests.
+
+**Double-entry ledger.** Every money movement is a `transaction` made of `entries` that sum to zero:
+- A transfer is −amount on the sender and +amount on the receiver.
+- A deposit is −amount on a system account per currency (`sys_external_inr`, which stands for "money from outside") and +amount on the user's account.
+
+Each account's `balance` column is a cached total of its entries, updated in the same database transaction. `/v1/admin/reconciliation` checks three invariants from one consistent snapshot:
+- every balance equals the sum of its entries;
+- every transaction sums to zero;
+- each currency's total across all accounts is zero.
+
+**Balances never go below zero.** Writes run in a single `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock, so they happen one at a time. The code checks every leg of a transaction before it writes anything. A `CHECK` constraint on the table backs that up: when I removed the code check in a test, the database still refused the negative balance.
+
+**Reversals instead of edits.** Nothing is ever changed or deleted, and mistakes are undone with an opposite transaction. A transaction can be reversed at most once; a `UNIQUE` constraint on `reverses_id` enforces this. A reversal can't itself be reversed. A reversal is refused if the money has already been spent.
+
+**Authorization.**
+- Clients authenticate with random 256-bit API keys. Only a SHA-256 hash of each key is stored.
+- A client can only read and spend from accounts it owns. Admins can read any account, but can't spend from accounts they don't own; they fix mistakes with reversals.
+- Only admins can deposit, because deposits create money in the system.
+- Ids are random UUIDs (`acc_…`, `txn_…`), not 1, 2, 3.
+
+**Idempotency.** Keys are scoped per client and expire after 24 hours. A background thread removes expired keys every hour. The key lookup, the money movement, the audit row and the saved response all commit in one transaction. Business outcomes are saved, including a refusal: retrying a refused transfer with the same key is still refused, even if money has arrived since. A request with bad input isn't saved, so you can fix it and reuse the key.
+
+**Audit log.** Every write and every business refusal is recorded with the client, the request id, the action and the outcome. Each transaction also records the client and request id that created it.
+
+**Schema migrations.** Migrations are numbered and recorded in `schema_migrations`, and are applied when the database opens. A migration that is half-applied rolls back.
+
+**Hardening at the HTTP layer:**
+- A per-client token-bucket rate limit. Unauthenticated calls and failed logins share a per-IP limit, which slows down key guessing.
+- At most 64 requests are handled at once, and each request has a 10-second timeout.
+- Bodies are capped at 64 KB, and malformed `Content-Length` values are rejected.
+- `Host`/`Origin` allowlist, JSON-only POSTs, and `Cache-Control: no-store` / `nosniff` headers.
+- Optional TLS 1.2+, with HSTS.
+- One JSON access-log line per request, with request ids.
+
+## Operations
+
+| Setting | Default | |
+|---|---|---|
+| `PORT`, `HOST` | `8000`, `127.0.0.1` | |
+| `WALLET_DB` or `--db` | `wallet.db` | |
+| `WALLET_ADMIN_KEY` | (none) | Register a fixed admin key of 32 or more characters instead of printing a generated one. |
+| `ALLOWED_HOSTS` | (none) | Extra hostnames to serve besides localhost, comma-separated. |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | (none) | Serve HTTPS. |
+| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST` | `600`, `100` | |
+| `MAX_WORKERS` | `64` | The most requests handled at once. |
 
 ```sh
-curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts -d '{"name":"Asha"}'
-curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts -d '{"name":"Ravi"}'
-curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts/1/deposits -d '{"amount":10000}'
-curl -H 'Content-Type: application/json' -XPOST localhost:8000/transfers -H 'Idempotency-Key: abc' \
-     -d '{"from_account_id":1,"to_account_id":2,"amount":2500}'
-curl localhost:8000/accounts/1
+python server.py create-client ops --admin     # make another admin key
+python server.py backup backups/wallet-copy.db # consistent copy, safe while the server runs
 ```
-
-## How it works
-
-- **[wallet.py](wallet.py)** holds all the rules. **[server.py](server.py)** is a thin HTTP layer over it. **[test_wallet.py](test_wallet.py)** holds the tests.
-- **No negative balances.** Each write runs in one `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock, so transfers run one at a time. The debit is `UPDATE … SET balance = balance - ? WHERE id = ? AND balance >= ?`. If no row changes, the transfer is refused. A `CHECK (balance >= 0)` constraint on the table is the last line of defence.
-- **Ledger.** Every deposit and transfer is also written to an append-only `ledger` table. The tests check that each balance equals what the ledger says came in minus what went out.
-- **Idempotency.** Any POST can send an `Idempotency-Key` header. The key lookup, the money movement and the saved response all commit in the same transaction. A crash therefore can't leave money moved without the key recorded, or the other way round. A repeat returns the saved response with `Idempotent-Replayed: true`. Business outcomes are saved, including a refusal: retrying a refused transfer with the same key is still refused, even if money has arrived since. A request with bad input is not saved, so you can fix it and reuse the key.
-- **Survives restarts.** Data is kept in a SQLite file, in WAL mode.
 
 ## How I checked it
 
-- **Required tests:** a transfer that works and a transfer that's refused (`CoreTests`).
-- **Stretch tests:**
-  - Idempotency: repeats, a key reused for a different request, a refusal replayed, and 20 threads sending the same key at once.
-  - Concurrency: 16 threads × 100 random transfers. Money is conserved, no balance goes negative, and every balance matches the ledger. Separately, 50 threads race to take 100 from an account holding 1000, and exactly 10 succeed.
-  - Restart: data and idempotency keys survive reopening the database.
-  - HTTP: the full flow against the real server.
-- **Checking the tests:** I removed the `balance >= ?` guard and the `CHECK` constraint from a copy, and three tests failed: the refused-transfer test and both concurrency tests.
-- **By hand:** I ran the server with curl, restarted it, and the balances were still there.
+- **43 tests:**
+  - The two the brief asks for: a transfer that works and a transfer that's refused.
+  - Authorization rules.
+  - The double-entry invariants, including detecting a balance edited outside the API.
+  - Reversals, currency mismatch, the balance limit, and pagination.
+  - Idempotency, including per-client scoping, expiry with a fake clock, and 20 threads sending the same key at once.
+  - The audit log.
+  - Concurrency: 16 threads × 100 random transfers keep money conserved and the ledger reconciled. In another test, 50 threads race to drain an account and exactly 10 succeed.
+  - Restart, migrations, backup and the rate limiter.
+  - HTTP end to end, including over real TLS.
+- **Checking the tests catch bugs:** I broke copies of the code four ways and confirmed tests failed each time:
+  - no overdraft check;
+  - anyone can spend from any account;
+  - anyone can deposit;
+  - idempotency keys shared between clients.
+- **By hand:** I ran the real server and command-line tool, restarted it, and checked that balances, keys and reconciliation survived.
+
+## What this still is not
+
+These are infrastructure jobs, not code. I left them out on purpose, because they would break "runs with one command, nothing to install":
+
+- **Row-level locking.** SQLite has one writer, so transfers between unrelated accounts still wait for each other. The next step is Postgres with `SELECT … FOR UPDATE` on just the two accounts, always locked in id order to avoid deadlocks.
+- **High availability.** That means replication, failover, and backups on a schedule. `backup` is the building block; scheduling it and storing copies off the machine belongs to the platform.
+- **A production web server.** `http.server` from the standard library, with the limits above, is fine for this. Real traffic should run behind a reverse proxy or a WSGI/ASGI server that terminates TLS and absorbs slow clients.
+- **Key management.** There's no rotation or revocation of API keys. A real system would use OAuth, or keys with scopes and expiry.
 
 ## What I'd change
 
-**Move to Postgres with row-level locks.** `BEGIN IMMEDIATE` locks the whole database for every write. That is simple and correct, but every transfer waits on every other transfer, even when they touch different accounts. With Postgres, I'd lock only the two account rows (`SELECT … FOR UPDATE`, always in id order to avoid deadlocks). Unrelated transfers could then run in parallel.
-
-Other things I'd add with more time:
-
-- Idempotency keys are global and never expire. I'd scope them per client and expire them after about 24 hours.
-- There is no authentication: anyone can move money out of any account.
-- The ledger is only written to. It's never used as the source of truth or reconciled against balances in production.
+The balance cache and the ledger can drift apart if someone edits the database by hand. Reconciliation detects that, but only when someone runs it. I'd run reconciliation on a schedule and alert on any mismatch. When moving to Postgres, I'd also make `balance` derived (a materialized total per account, updated only by the ledger), so no code path can ever write it directly.
