@@ -272,6 +272,14 @@ class HttpTests(WalletTestCase):
         # A form post, the kind another website can send without CORS, is refused.
         self.assertEqual(raw_post(b"name=x", {"Content-Type": "application/x-www-form-urlencoded"}), 415)
 
+    def test_foreign_host_or_origin_is_refused(self):
+        # What a DNS-rebinding page would send: our IP, but its own hostname.
+        self.assertEqual(self.request("GET", "/health", headers={"Host": "evil.example:8000"})[0], 403)
+        body = {"name": "x"}
+        self.assertEqual(self.request("POST", "/accounts", body, {"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.request("POST", "/accounts", body, {"Origin": "http://localhost:3000"})[0], 201)
+        self.assertEqual(self.request("GET", "/health", headers={"Host": "localhost:8000"})[0], 200)
+
     def test_negative_content_length_is_rejected(self):
         import http.client
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)

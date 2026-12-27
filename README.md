@@ -9,7 +9,7 @@ python server.py              # serves http://127.0.0.1:8000, data in ./wallet.d
 python -m unittest -v         # runs the tests (about 30s, mostly the concurrency tests)
 ```
 
-You can set `PORT`, `HOST` and `WALLET_DB` to change the port, host and database file.
+You can set `PORT`, `HOST` and `WALLET_DB` to change the port, host and database file. The server only answers requests addressed to `localhost` or `127.0.0.1`. To serve another hostname, list it in `ALLOWED_HOSTS` (comma-separated), for example when deploying.
 
 ## API
 
@@ -27,6 +27,7 @@ Every error has the form `{"error": {"code", "message"}}`:
 - `409 insufficient_funds`: the transfer would take the balance below zero. Nothing moves.
 - `422 idempotency_key_reused`: the key was already used for a different request.
 - `415 unsupported_media_type`: a POST without `Content-Type: application/json`. This stops other websites from sending cross-site form posts to a server running on your machine.
+- `403 forbidden_host`: the `Host` or `Origin` header names a hostname not on the allowlist. This blocks DNS rebinding, where a malicious site makes your browser treat it as `localhost`.
 
 ```sh
 curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts -d '{"name":"Asha"}'

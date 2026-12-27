@@ -28,7 +28,31 @@ class WalletHandler(BaseHTTPRequestHandler):
 
     # --- routing ------------------------------------------------------------
 
+    def _host_allowed(self):
+        """Refuse requests addressed to a hostname we don't serve.
+
+        A DNS-rebinding page can make the browser treat it as same-origin with
+        this server, but the browser still sends the attacker's hostname in
+        `Host`. Checking `Host` (and `Origin`, when sent) defeats that.
+        """
+        def hostname(value):
+            value = value.split("://", 1)[-1].split("/", 1)[0]
+            if value.startswith("["):  # IPv6 literal like [::1]:8000
+                return value[1:].split("]", 1)[0].lower()
+            return value.rsplit(":", 1)[0].lower() if ":" in value else value.lower()
+
+        host = self.headers.get("Host")
+        if host is None or hostname(host) not in self.allowed_hosts:
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or hostname(origin) in self.allowed_hosts
+
+    def _refuse_host(self):
+        self._send(403, {"error": {"code": "forbidden_host", "message": "unexpected Host or Origin"}})
+
     def do_GET(self):
+        if not self._host_allowed():
+            return self._refuse_host()
         match = re.fullmatch(r"/accounts/(\d+)", self.path)
         if match:
             return self._handle(lambda: (200, self.wallet.get_account(int(match[1])), False))
@@ -37,7 +61,9 @@ class WalletHandler(BaseHTTPRequestHandler):
         self._send(404, {"error": {"code": "not_found", "message": "no such route"}})
 
     def do_POST(self):
-        key = self.headers.get("Idempotency-Key")
+        if not self._host_allowed():
+            return self._refuse_host()
+        key =self.headers.get("Idempotency-Key")
         if key is not None and not (1 <= len(key) <= 255):
             return self._send_error(invalid("Idempotency-Key must be 1-255 characters"))
 
@@ -113,8 +139,9 @@ class WalletHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def make_server(db_path, host="127.0.0.1", port=8000):
-    handler = type("Handler", (WalletHandler,), {"wallet": Wallet(db_path)})
+def make_server(db_path, host="127.0.0.1", port=8000, allowed_hosts=()):
+    allowed = {"127.0.0.1", "localhost", "::1", *(h.strip().lower() for h in allowed_hosts if h.strip())}
+    handler = type("Handler", (WalletHandler,), {"wallet": Wallet(db_path), "allowed_hosts": allowed})
     return ThreadingHTTPServer((host, port), handler)
 
 
@@ -122,7 +149,9 @@ if __name__ == "__main__":
     db_path = os.environ.get("WALLET_DB", "wallet.db")
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8000"))
-    server = make_server(db_path, host, port)
+    # Extra hostnames to serve, e.g. ALLOWED_HOSTS=wallet.example.com when deployed.
+    extra_hosts = os.environ.get("ALLOWED_HOSTS", "").split(",")
+    server = make_server(db_path, host, port, extra_hosts)
     print(f"wallet API on http://{host}:{port}  (data in {db_path})")
     try:
         server.serve_forever()
