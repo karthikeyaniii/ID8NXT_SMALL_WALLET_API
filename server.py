@@ -10,7 +10,6 @@ logs, metrics, TLS, and the Host/Origin/Content-Type checks.
 """
 
 import argparse
-import getpass
 import ipaddress
 import json
 import logging
@@ -18,7 +17,6 @@ import os
 import re
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
@@ -257,7 +255,10 @@ class WalletHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         started = time.monotonic()
-        self.client_ip = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"), self.trusted_proxies)
+        # Join every X-Forwarded-For line in order: reading only the first would
+        # let a client's own forged line hide the one our proxy appended.
+        forwarded = ",".join(self.headers.get_all("X-Forwarded-For") or []) or None
+        self.client_ip = client_ip(self.client_address[0], forwarded, self.trusted_proxies)
         supplied = self.headers.get("X-Request-Id", "")
         self.request_id = supplied if _REQUEST_ID.fullmatch(supplied) else uuid.uuid4().hex
         route_name, client, headers = "unmatched", None, {}
@@ -519,44 +520,114 @@ def write_bootstrap_admin_key(wallet, db_path):
     """
     key_path = db_path + ".admin-key"
     try:
-        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = create_private_file(key_path)
     except FileExistsError:
         raise SystemExit(
             f"{key_path} exists but the database has no active admin. "
             "Remove the file, or set WALLET_ADMIN_KEY."
         )
-    # Lock the (still empty) file down before any secret goes into it.
-    if not restrict_to_owner(key_path):
-        os.close(fd)
-        os.remove(key_path)
-        raise SystemExit(
-            f"could not make {key_path} private to the current user; "
-            "set WALLET_ADMIN_KEY instead"
-        )
+    except OSError as error:
+        raise SystemExit(f"could not create a private {key_path} ({error}); set WALLET_ADMIN_KEY instead")
     _, key = wallet.create_client("admin", "admin")
     with os.fdopen(fd, "w") as f:
         f.write(key + "\n")
     return key_path
 
 
-def restrict_to_owner(path):
-    """Make `path` accessible only to the current user. Returns True on success.
+def create_private_file(path):
+    """Create a new file that only the current user can open; return a write fd.
 
-    On POSIX the 0o600 mode from os.open already does this. On Windows that
-    mode only toggles the read-only flag and the file inherits its folder's
-    ACL, so replace the ACL with a single full-control grant for this user.
+    The permissions are part of the creation call itself, so there is never a
+    moment when the file exists with looser access. Fails if `path` exists.
     """
     if os.name != "nt":
-        os.chmod(path, 0o600)
-        return True
+        # The mode is applied atomically at creation (umask can only narrow it).
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return _create_private_file_windows(path)
+
+
+def _create_private_file_windows(path):
+    # On Windows the os.open mode only sets the read-only flag, and the file
+    # would inherit its folder's ACL. Instead, pass CreateFileW a protected
+    # DACL granting full control to the current user's SID and nobody else.
+    # Calling the Win32 API directly also avoids launching icacls/whoami,
+    # which Windows would look up in the current directory first.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [wintypes.LPVOID]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES),
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSidToStringSidW.argtypes = [wintypes.LPVOID, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.DWORD),
+    ]
+
+    def fail():
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    # 1. The current user's SID, from the process token.
+    TOKEN_QUERY, TOKEN_USER_CLASS = 0x0008, 1
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        fail()
     try:
-        user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        user = getpass.getuser()
-    result = subprocess.run(
-        ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"], capture_output=True, text=True
-    )
-    return result.returncode == 0
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, TOKEN_USER_CLASS, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, TOKEN_USER_CLASS, buffer, size, ctypes.byref(size)):
+            fail()
+        sid = ctypes.cast(buffer, ctypes.POINTER(wintypes.LPVOID))[0]  # TOKEN_USER.User.Sid
+        sid_text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(sid_text)):
+            fail()
+        try:
+            user_sid = sid_text.value
+        finally:
+            kernel32.LocalFree(sid_text)
+    finally:
+        kernel32.CloseHandle(token)
+
+    # 2. A protected DACL ("P": nothing inherited) with one ACE: full access for that SID.
+    descriptor = wintypes.LPVOID()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"D:P(A;;FA;;;{user_sid})", 1, ctypes.byref(descriptor), None
+    ):
+        fail()
+    try:
+        attributes = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), descriptor, False)
+        GENERIC_WRITE, NO_SHARING, CREATE_NEW, FILE_ATTRIBUTE_NORMAL = 0x40000000, 0, 1, 0x80
+        handle = kernel32.CreateFileW(
+            path, GENERIC_WRITE, NO_SHARING, ctypes.byref(attributes), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None
+        )
+        if handle in (None, wintypes.HANDLE(-1).value):
+            error = ctypes.get_last_error()
+            if error == 80:  # ERROR_FILE_EXISTS
+                raise FileExistsError(path)
+            raise ctypes.WinError(error)
+    finally:
+        kernel32.LocalFree(descriptor)
+    return msvcrt.open_osfhandle(handle, os.O_WRONLY)
 
 
 def serve(db_path):

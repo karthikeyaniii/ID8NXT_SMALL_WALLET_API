@@ -639,6 +639,20 @@ class HttpProxyTests(HttpTestCase):
         self.assertEqual([as_user("198.51.100.1") for _ in range(3)], [200, 200, 429])
         self.assertEqual(as_user("198.51.100.2"), 200)  # a different user isn't locked out
 
+    def test_a_forged_extra_header_line_does_not_pick_the_bucket(self):
+        def send(forged):
+            conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+            conn.putrequest("GET", "/health")
+            conn.putheader("X-Forwarded-For", forged)  # the client's own line
+            conn.putheader("X-Forwarded-For", "198.51.100.50")  # the line our proxy appended
+            conn.endheaders()
+            status = conn.getresponse().status
+            conn.close()
+            return status
+
+        # A new forged address each time must not buy a fresh bucket.
+        self.assertEqual([send(f"6.6.6.{i}") for i in range(3)], [200, 200, 429])
+
 
 class HttpAnonymousBudgetTests(HttpTestCase):
     server_options = {"rate_per_minute": 60, "burst": 3}

@@ -6,7 +6,7 @@ A wallet service. Accounts hold a balance in paise (integers only, so there are 
 
 ```sh
 python server.py              # serves http://127.0.0.1:8000, data in ./wallet.db
-python -m unittest -v         # 54 tests, about 40s (most of it is the concurrency tests)
+python -m unittest -v         # 55 tests, about 45s (most of it is the concurrency tests)
 ```
 
 On first start the server creates an admin client and writes its API key to `wallet.db.admin-key`, a file only you can read. The key is never printed, so it doesn't end up in logs.
@@ -91,7 +91,7 @@ Each account's `balance` column is a cached total of its entries, updated in the
 - `revoke-client` disables a key at once.
 - The admin set through `WALLET_ADMIN_KEY` has a fixed id, so changing the variable replaces the old key instead of leaving it valid.
 - If that key has been revoked, the server refuses to start rather than bring it back.
-- The generated key file is locked to its owner before the key is written: mode 0600 on Linux and macOS, an owner-only access list on Windows. If that fails, the server won't write the key.
+- The generated key file is created private, with its permissions set in the same call that creates it: mode 0600 on Linux and macOS, and an owner-only access list through the Windows API on Windows. There is never a moment when the file exists with looser access, and no helper program is launched. If this fails, the server won't write the key.
 - A client can only read and spend from accounts it owns. Admins can read any account, but can't spend from accounts they don't own; they fix mistakes with reversals.
 - Only admins can deposit, because deposits create money in the system.
 - Ids are random UUIDs (`acc_…`, `txn_…`), not 1, 2, 3.
@@ -141,7 +141,7 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
 
 ## How I checked it
 
-- **54 tests:**
+- **55 tests:**
   - The two the brief asks for: a transfer that works and a transfer that's refused.
   - Authorization rules.
   - The double-entry invariants, including detecting a balance edited outside the API.
@@ -150,7 +150,7 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
   - The audit log.
   - Concurrency: 16 threads × 100 random transfers keep money conserved and the ledger reconciled. In another test, 50 threads race to drain an account and exactly 10 succeed.
   - Restart, migrations, backup, and key revocation and rotation, including that a restart cannot revive a revoked key.
-  - Rate limits, including the per-IP budget shared across keys, the separate anonymous budget, the signup budget, and client IPs behind a trusted proxy.
+  - Rate limits, including the per-IP budget shared across keys, the separate anonymous budget, the signup budget, and client IPs behind a trusted proxy, including a forged extra `X-Forwarded-For` line.
   - Connection limits, including the per-IP cap and slow clients being cut off at the deadline.
   - The Windows access list on the admin key file.
   - HTTP end to end, including over real TLS.
