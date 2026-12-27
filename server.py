@@ -1,0 +1,120 @@
+"""HTTP layer for the wallet. Run with:  python server.py
+
+    POST /accounts                  {"name": "Asha"}            -> 201 account
+    GET  /accounts/{id}                                         -> 200 account
+    POST /accounts/{id}/deposits    {"amount": 5000}            -> 201 deposit
+    POST /transfers                 {"from_account_id": 1,
+                                     "to_account_id": 2,
+                                     "amount": 2500}            -> 201 transfer
+
+Any POST may carry an `Idempotency-Key` header. Repeating a request with the
+same key returns the saved response (with `Idempotent-Replayed: true`) and does
+not move money again.
+"""
+
+import json
+import os
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from wallet import Wallet, WalletError, invalid
+
+MAX_BODY_BYTES = 64 * 1024
+
+
+class WalletHandler(BaseHTTPRequestHandler):
+    wallet = None  # set by make_server
+
+    # --- routing ------------------------------------------------------------
+
+    def do_GET(self):
+        match = re.fullmatch(r"/accounts/(\d+)", self.path)
+        if match:
+            return self._handle(lambda: (200, self.wallet.get_account(int(match[1])), False))
+        if self.path == "/health":
+            return self._send(200, {"status": "ok"})
+        self._send(404, {"error": {"code": "not_found", "message": "no such route"}})
+
+    def do_POST(self):
+        key = self.headers.get("Idempotency-Key")
+        if key is not None and not (1 <= len(key) <= 255):
+            return self._send_error(invalid("Idempotency-Key must be 1-255 characters"))
+
+        if self.path == "/accounts":
+            return self._handle(lambda: self.wallet.create_account(
+                name=self._body().get("name", ""), idempotency_key=key))
+
+        match = re.fullmatch(r"/accounts/(\d+)/deposits", self.path)
+        if match:
+            return self._handle(lambda: self.wallet.deposit(
+                int(match[1]), self._body().get("amount"), idempotency_key=key))
+
+        if self.path == "/transfers":
+            def transfer():
+                body = self._body()
+                return self.wallet.transfer(
+                    body.get("from_account_id"),
+                    body.get("to_account_id"),
+                    body.get("amount"),
+                    idempotency_key=key,
+                )
+            return self._handle(transfer)
+
+        self._send(404, {"error": {"code": "not_found", "message": "no such route"}})
+
+    # --- helpers ------------------------------------------------------------
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY_BYTES:
+            raise invalid("request body too large")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise invalid("request body must be valid JSON")
+        if not isinstance(body, dict):
+            raise invalid("request body must be a JSON object")
+        return body
+
+    def _handle(self, action):
+        try:
+            status, body, replayed = action()
+        except WalletError as error:
+            return self._send_error(error)
+        except Exception:  # never leak internals; log and return a plain 500
+            self.log_error("unhandled error on %s %s", self.command, self.path)
+            import traceback
+            traceback.print_exc()
+            return self._send(500, {"error": {"code": "internal", "message": "internal error"}})
+        self._send(status, body, {"Idempotent-Replayed": "true"} if replayed else None)
+
+    def _send_error(self, error):
+        self._send(error.status, error.body())
+
+    def _send(self, status, body, headers=None):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def make_server(db_path, host="127.0.0.1", port=8000):
+    handler = type("Handler", (WalletHandler,), {"wallet": Wallet(db_path)})
+    return ThreadingHTTPServer((host, port), handler)
+
+
+if __name__ == "__main__":
+    db_path = os.environ.get("WALLET_DB", "wallet.db")
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    server = make_server(db_path, host, port)
+    print(f"wallet API on http://{host}:{port}  (data in {db_path})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
