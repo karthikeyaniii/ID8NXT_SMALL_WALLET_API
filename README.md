@@ -26,12 +26,13 @@ Every error has the form `{"error": {"code", "message"}}`:
 - `404 account_not_found`: one of the accounts doesn't exist.
 - `409 insufficient_funds`: the transfer would take the balance below zero. Nothing moves.
 - `422 idempotency_key_reused`: the key was already used for a different request.
+- `415 unsupported_media_type`: a POST without `Content-Type: application/json`. This stops other websites from sending cross-site form posts to a server running on your machine.
 
 ```sh
-curl -XPOST localhost:8000/accounts -d '{"name":"Asha"}'
-curl -XPOST localhost:8000/accounts -d '{"name":"Ravi"}'
-curl -XPOST localhost:8000/accounts/1/deposits -d '{"amount":10000}'
-curl -XPOST localhost:8000/transfers -H 'Idempotency-Key: abc' \
+curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts -d '{"name":"Asha"}'
+curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts -d '{"name":"Ravi"}'
+curl -H 'Content-Type: application/json' -XPOST localhost:8000/accounts/1/deposits -d '{"amount":10000}'
+curl -H 'Content-Type: application/json' -XPOST localhost:8000/transfers -H 'Idempotency-Key: abc' \
      -d '{"from_account_id":1,"to_account_id":2,"amount":2500}'
 curl localhost:8000/accounts/1
 ```

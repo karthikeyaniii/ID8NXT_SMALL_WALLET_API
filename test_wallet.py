@@ -262,10 +262,25 @@ class HttpTests(WalletTestCase):
         status, err, _ = self.request("POST", "/transfers", {"amount": 10})
         self.assertEqual((status, err["error"]["code"]), (400, "invalid_request"))
 
-        req = urllib.request.Request(self.base + "/accounts", data=b"not json", method="POST")
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(req)
-        self.assertEqual(caught.exception.code, 400)
+        def raw_post(data, headers):
+            req = urllib.request.Request(self.base + "/accounts", data=data, method="POST", headers=headers)
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(req)
+            return caught.exception.code
+
+        self.assertEqual(raw_post(b"not json", {"Content-Type": "application/json"}), 400)
+        # A form post, the kind another website can send without CORS, is refused.
+        self.assertEqual(raw_post(b"name=x", {"Content-Type": "application/x-www-form-urlencoded"}), 415)
+
+    def test_negative_content_length_is_rejected(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        conn.putrequest("POST", "/accounts")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "-1")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
 
 
 def run_threads(target, count):

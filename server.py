@@ -24,6 +24,7 @@ MAX_BODY_BYTES = 64 * 1024
 
 class WalletHandler(BaseHTTPRequestHandler):
     wallet = None  # set by make_server
+    timeout = 10  # seconds; a client that stalls mid-request is dropped
 
     # --- routing ------------------------------------------------------------
 
@@ -65,7 +66,16 @@ class WalletHandler(BaseHTTPRequestHandler):
     # --- helpers ------------------------------------------------------------
 
     def _body(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        # Requiring JSON means a browser on another site can't send a "simple"
+        # cross-site POST here; it would need a CORS preflight we never approve.
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if content_type != "application/json":
+            raise WalletError(415, "unsupported_media_type",
+                              "Content-Type must be application/json", stored=False)
+        header = self.headers.get("Content-Length") or "0"
+        if not header.isascii() or not header.isdigit():
+            raise invalid("Content-Length must be a non-negative integer")
+        length = int(header)
         if length > MAX_BODY_BYTES:
             raise invalid("request body too large")
         raw = self.rfile.read(length) if length else b"{}"
