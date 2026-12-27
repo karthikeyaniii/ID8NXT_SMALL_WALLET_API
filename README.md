@@ -6,7 +6,7 @@ A wallet service. Accounts hold a balance in paise (integers only, so there are 
 
 ```sh
 python server.py              # serves http://127.0.0.1:8000, data in ./wallet.db
-python -m unittest -v         # 49 tests, about 45s (most of it is the concurrency tests)
+python -m unittest -v         # 54 tests, about 40s (most of it is the concurrency tests)
 ```
 
 On first start the server creates an admin client and writes its API key to `wallet.db.admin-key`, a file only you can read. The key is never printed, so it doesn't end up in logs.
@@ -88,7 +88,10 @@ Each account's `balance` column is a cached total of its entries, updated in the
 
 **Authorization.**
 - Clients authenticate with random 256-bit API keys. Only a SHA-256 hash of each key is stored.
-- `revoke-client` disables a key at once. The admin set through `WALLET_ADMIN_KEY` has a fixed id, so changing the variable replaces the old key instead of leaving it valid.
+- `revoke-client` disables a key at once.
+- The admin set through `WALLET_ADMIN_KEY` has a fixed id, so changing the variable replaces the old key instead of leaving it valid.
+- If that key has been revoked, the server refuses to start rather than bring it back.
+- The generated key file is locked to its owner before the key is written: mode 0600 on Linux and macOS, an owner-only access list on Windows. If that fails, the server won't write the key.
 - A client can only read and spend from accounts it owns. Admins can read any account, but can't spend from accounts they don't own; they fix mistakes with reversals.
 - Only admins can deposit, because deposits create money in the system.
 - Ids are random UUIDs (`acc_…`, `txn_…`), not 1, 2, 3.
@@ -100,7 +103,12 @@ Each account's `balance` column is a cached total of its entries, updated in the
 **Schema migrations.** Migrations are numbered and recorded in `schema_migrations`, and are applied when the database opens. A migration that is half-applied rolls back.
 
 **Hardening at the HTTP layer:**
-- Token-bucket rate limits. Every request counts against its IP address, and authenticated requests also count against the client, so creating more keys from one IP doesn't buy more requests. Signups have a separate, smaller budget of 20 per hour per IP. Failed logins count against the IP, which slows down key guessing.
+- Token-bucket rate limits:
+  - Every request counts against its IP address, and authenticated requests also count against the client. Creating more keys from one IP doesn't buy more requests.
+  - Anonymous and authenticated traffic have separate per-IP budgets, so anonymous traffic can't use up the budget of signed-in clients behind the same IP.
+  - Signups have a separate, smaller budget of 20 per hour per IP.
+  - Failed logins count against the IP, which slows down key guessing.
+  - Behind a reverse proxy, set `TRUSTED_PROXIES`. The client's IP is then taken from the right-most untrusted `X-Forwarded-For` entry. From any other peer the header is ignored, so it can't be forged.
 - Connection limits:
   - At most 64 connections are handled at once, and at most 16 from one IP.
   - When every slot is busy, new connections are closed rather than queued.
@@ -123,6 +131,7 @@ Each account's `balance` column is a cached total of its entries, updated in the
 | `SIGNUPS_PER_HOUR` | `20` | Per IP. |
 | `MAX_WORKERS`, `MAX_CONNECTIONS_PER_IP` | `64`, `16` | |
 | `CONNECTION_DEADLINE_SECONDS` | `30` | |
+| `TRUSTED_PROXIES` | (none) | IPs or CIDR ranges of your reverse proxies, comma-separated. These are exempt from the per-IP connection cap, and their `X-Forwarded-For` header is trusted. |
 
 ```sh
 python server.py create-client ops --admin     # make another admin key
@@ -132,7 +141,7 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
 
 ## How I checked it
 
-- **49 tests:**
+- **54 tests:**
   - The two the brief asks for: a transfer that works and a transfer that's refused.
   - Authorization rules.
   - The double-entry invariants, including detecting a balance edited outside the API.
@@ -140,9 +149,10 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
   - Idempotency, including per-client scoping, expiry with a fake clock, and 20 threads sending the same key at once.
   - The audit log.
   - Concurrency: 16 threads × 100 random transfers keep money conserved and the ledger reconciled. In another test, 50 threads race to drain an account and exactly 10 succeed.
-  - Restart, migrations, backup, and key revocation and rotation.
-  - Rate limits, including the per-IP budget shared across keys and the signup budget.
+  - Restart, migrations, backup, and key revocation and rotation, including that a restart cannot revive a revoked key.
+  - Rate limits, including the per-IP budget shared across keys, the separate anonymous budget, the signup budget, and client IPs behind a trusted proxy.
   - Connection limits, including the per-IP cap and slow clients being cut off at the deadline.
+  - The Windows access list on the admin key file.
   - HTTP end to end, including over real TLS.
 - **Checking the tests catch bugs:** I broke copies of the code four ways and confirmed tests failed each time:
   - no overdraft check;

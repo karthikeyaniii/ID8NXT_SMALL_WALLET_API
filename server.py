@@ -10,12 +10,15 @@ logs, metrics, TLS, and the Host/Origin/Content-Type checks.
 """
 
 import argparse
+import getpass
+import ipaddress
 import json
 import logging
 import os
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -195,6 +198,42 @@ def _match(method, path):
     raise WalletError(404, "not_found", "no such route", stored=False)
 
 
+# --- client address ---------------------------------------------------------------
+
+
+def parse_networks(values):
+    """'10.0.0.0/8, 127.0.0.1' -> [ip_network, ...]"""
+    return [ipaddress.ip_network(v.strip(), strict=False) for v in values if v.strip()]
+
+
+def _is_trusted(address, trusted):
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return any(ip in network for network in trusted)
+
+
+def client_ip(peer, forwarded_for, trusted):
+    """The address to rate-limit: the peer, unless the peer is a trusted proxy.
+
+    Behind a trusted proxy, walk X-Forwarded-For from the right (the end our
+    own proxies appended) and take the first address that isn't one of our
+    proxies. Entries further left are client-supplied and can be forged, so
+    they are never used. From any other peer the header is ignored.
+    """
+    if not forwarded_for or not _is_trusted(peer, trusted):
+        return peer
+    for hop in reversed([h.strip() for h in forwarded_for.split(",")]):
+        try:
+            ipaddress.ip_address(hop)
+        except ValueError:
+            return peer  # malformed chain: fall back to the proxy itself
+        if not _is_trusted(hop, trusted):
+            return hop
+    return peer
+
+
 # --- request handler -----------------------------------------------------------
 
 
@@ -205,6 +244,7 @@ class WalletHandler(BaseHTTPRequestHandler):
     limiter = None
     signup_limiter = None
     metrics = None
+    trusted_proxies = ()
     tls = False
 
     timeout = 10  # seconds; a client that stalls mid-request is dropped
@@ -217,6 +257,7 @@ class WalletHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         started = time.monotonic()
+        self.client_ip = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"), self.trusted_proxies)
         supplied = self.headers.get("X-Request-Id", "")
         self.request_id = supplied if _REQUEST_ID.fullmatch(supplied) else uuid.uuid4().hex
         route_name, client, headers = "unmatched", None, {}
@@ -232,9 +273,11 @@ class WalletHandler(BaseHTTPRequestHandler):
             # Every request is charged to its IP, and authenticated ones to the
             # client too; both must allow it. So minting many keys from one IP
             # doesn't buy more requests, and failed logins slow key guessing.
+            # Anonymous traffic has its own per-IP bucket so it can't use up
+            # the budget of authenticated clients behind the same IP.
             # Signups have their own much smaller budget.
-            ip = self.client_address[0]
-            allowed, retry_after = self.limiter.allow(f"ip:{ip}")
+            ip = self.client_ip
+            allowed, retry_after = self.limiter.allow(f"{'ip' if client else 'anon'}:{ip}")
             if allowed and client:
                 allowed, retry_after = self.limiter.allow(f"client:{client['id']}")
             if allowed and route_name == "create_client":
@@ -264,7 +307,7 @@ class WalletHandler(BaseHTTPRequestHandler):
             "route": route_name,
             "status": status,
             "client_id": client["id"] if client else None,
-            "remote": self.client_address[0],
+            "remote": self.client_ip,
             "duration_ms": round(elapsed * 1000, 2),
         }))
 
@@ -359,11 +402,12 @@ class WalletHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, address, handler, max_workers, max_per_ip, deadline):
+    def __init__(self, address, handler, max_workers, max_per_ip, deadline, trusted_proxies=()):
         self._slots = threading.BoundedSemaphore(max_workers)
         self._per_ip = {}
         self._per_ip_lock = threading.Lock()
         self.max_per_ip = max_per_ip
+        self.trusted_proxies = trusted_proxies
         self.deadline = deadline
         super().__init__(address, handler)
 
@@ -380,8 +424,10 @@ class WalletHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         ip = client_address[0]
+        # A trusted proxy carries many users' connections, so it is exempt.
+        cap = self.max_per_ip if not _is_trusted(ip, self.trusted_proxies) else float("inf")
         with self._per_ip_lock:
-            if self._per_ip.get(ip, 0) >= self.max_per_ip:
+            if self._per_ip.get(ip, 0) >= cap:
                 self.shutdown_request(request)
                 return
             self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
@@ -425,9 +471,11 @@ def make_server(
     max_workers=64,
     max_per_ip=16,
     deadline=30,
+    trusted_proxies=(),
     tls_cert=None,
     tls_key=None,
 ):
+    proxies = parse_networks(trusted_proxies)
     allowed = {"127.0.0.1", "localhost", "::1", *(h.strip().lower() for h in allowed_hosts if h.strip())}
     wallet = Wallet(db_path)
     handler = type("Handler", (WalletHandler,), {
@@ -437,8 +485,9 @@ def make_server(
         "signup_limiter": RateLimiter(signups_per_hour / 60.0, burst=5),
         "metrics": Metrics(),
         "tls": bool(tls_cert),
+        "trusted_proxies": proxies,
     })
-    server = WalletHTTPServer((host, port), handler, max_workers, max_per_ip, deadline)
+    server = WalletHTTPServer((host, port), handler, max_workers, max_per_ip, deadline, proxies)
     if tls_cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -476,10 +525,38 @@ def write_bootstrap_admin_key(wallet, db_path):
             f"{key_path} exists but the database has no active admin. "
             "Remove the file, or set WALLET_ADMIN_KEY."
         )
-    client, key = wallet.create_client("admin", "admin")
+    # Lock the (still empty) file down before any secret goes into it.
+    if not restrict_to_owner(key_path):
+        os.close(fd)
+        os.remove(key_path)
+        raise SystemExit(
+            f"could not make {key_path} private to the current user; "
+            "set WALLET_ADMIN_KEY instead"
+        )
+    _, key = wallet.create_client("admin", "admin")
     with os.fdopen(fd, "w") as f:
         f.write(key + "\n")
     return key_path
+
+
+def restrict_to_owner(path):
+    """Make `path` accessible only to the current user. Returns True on success.
+
+    On POSIX the 0o600 mode from os.open already does this. On Windows that
+    mode only toggles the read-only flag and the file inherits its folder's
+    ACL, so replace the ACL with a single full-control grant for this user.
+    """
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return True
+    try:
+        user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        user = getpass.getuser()
+    result = subprocess.run(
+        ["icacls", path, "/inheritance:r", "/grant:r", f"{user}:F"], capture_output=True, text=True
+    )
+    return result.returncode == 0
 
 
 def serve(db_path):
@@ -496,6 +573,8 @@ def serve(db_path):
         max_workers=int(env.get("MAX_WORKERS", "64")),
         max_per_ip=int(env.get("MAX_CONNECTIONS_PER_IP", "16")),
         deadline=int(env.get("CONNECTION_DEADLINE_SECONDS", "30")),
+        # Reverse proxies whose X-Forwarded-For we believe, e.g. 10.0.0.0/8.
+        trusted_proxies=env.get("TRUSTED_PROXIES", "").split(","),
         tls_cert=env.get("TLS_CERT_FILE"),
         tls_key=env.get("TLS_KEY_FILE"),
     )
@@ -503,7 +582,10 @@ def serve(db_path):
 
     admin_key = env.get("WALLET_ADMIN_KEY")
     if admin_key:
-        wallet.set_env_admin_key(admin_key)
+        try:
+            wallet.set_env_admin_key(admin_key)
+        except WalletError as error:
+            raise SystemExit(f"cannot start: {error.message}")
     elif not wallet.has_admin():
         key_path = write_bootstrap_admin_key(wallet, db_path)
         print(f"Created an admin client. Its API key is in {key_path} (readable only by you).", flush=True)

@@ -424,13 +424,31 @@ class Wallet:
         """
         if not isinstance(api_key, str) or len(api_key) < 32:
             raise invalid("an operator-supplied API key must be at least 32 characters")
+        key_hash = hash_api_key(api_key)
         with self._transaction() as conn:
+            current = conn.execute(
+                "SELECT api_key_hash, revoked_at FROM clients WHERE id = ?", (ENV_ADMIN_ID,)
+            ).fetchone()
+            if current is not None and current["api_key_hash"] == key_hash:
+                if current["revoked_at"] is not None:
+                    # A restart must not quietly bring a revoked key back.
+                    raise WalletError(
+                        409, "key_revoked",
+                        "WALLET_ADMIN_KEY was revoked; set a new key", stored=False,
+                    )
+                return self.authenticate(api_key)
             conn.execute(
                 "INSERT INTO clients (id, name, role, api_key_hash, created_at) "
                 "VALUES (?, 'admin (env)', 'admin', ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET api_key_hash = excluded.api_key_hash, "
                 "role = 'admin', revoked_at = NULL",
-                (ENV_ADMIN_ID, hash_api_key(api_key), self._now()),
+                (ENV_ADMIN_ID, key_hash, self._now()),
+            )
+            conn.execute(
+                "INSERT INTO audit_log (at, client_id, request_id, action, status, request) "
+                "VALUES (?, 'operator', NULL, ?, 200, ?)",
+                (self._now(), "set_env_admin_key" if current is None else "rotate_env_admin_key",
+                 json.dumps({"client_id": ENV_ADMIN_ID})),
             )
         return self.authenticate(api_key)
 

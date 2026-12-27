@@ -16,7 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from server import RateLimiter, make_server
+from server import RateLimiter, client_ip, make_server, parse_networks, write_bootstrap_admin_key
 from wallet import IDEMPOTENCY_TTL_SECONDS, MAX_BALANCE, Wallet, WalletError
 
 
@@ -185,6 +185,15 @@ class AuthorizationTests(WalletTestCase):
         self.assertIsNone(self.wallet.authenticate(old))
         self.assertEqual(self.wallet.authenticate(new)["role"], "admin")
         self.assertRefused(400, "invalid_request", lambda: self.wallet.set_env_admin_key("short"))
+
+    def test_restart_does_not_revive_a_revoked_env_admin_key(self):
+        key = "c" * 40
+        admin = self.wallet.set_env_admin_key(key)
+        self.wallet.set_env_admin_key(key)  # an ordinary restart: no change
+        self.wallet.revoke_client(admin["id"])
+        self.assertRefused(409, "key_revoked", lambda: self.wallet.set_env_admin_key(key))
+        self.assertIsNone(self.wallet.authenticate(key))
+        self.assertEqual(self.wallet.set_env_admin_key("d" * 40)["id"], admin["id"])  # a new key works
 
 
 class LedgerTests(WalletTestCase):
@@ -602,10 +611,57 @@ class HttpRateLimitTests(HttpTestCase):
         self.assertGreaterEqual(int(headers["Retry-After"]), 1)
 
     def test_extra_keys_from_one_ip_do_not_buy_more_requests(self):
-        keys = [self.signup("a"), self.signup("b")]  # 2 of the IP's 3 tokens
-        self.assertEqual(self.request("GET", "/health", key=keys[0])[0], 200)  # the 3rd
-        # A fresh client has its own budget, but the shared IP budget is spent.
-        self.assertEqual(self.request("POST", "/v1/accounts", {}, key=keys[1])[0], 429)
+        keys = [self.signup("a"), self.signup("b")]  # anonymous bucket, not counted below
+        statuses = [self.request("POST", "/v1/accounts", {}, key=keys[i % 2])[0] for i in range(4)]
+        # Each client has used at most 2 of its own 3 tokens, but together
+        # they've spent the IP's authenticated budget of 3.
+        self.assertEqual(statuses, [201, 201, 201, 429])
+
+
+class ProxyTests(unittest.TestCase):
+    def test_client_ip_behind_trusted_proxies(self):
+        proxies = parse_networks(["10.0.0.0/8"])
+        # Not from a proxy: the header is ignored, whatever it says.
+        self.assertEqual(client_ip("203.0.113.9", "1.2.3.4", proxies), "203.0.113.9")
+        # From our proxy: take the right-most address that isn't ours.
+        self.assertEqual(client_ip("10.0.0.5", "198.51.100.7", proxies), "198.51.100.7")
+        # A forged left-hand entry can't be used to pick someone else's bucket.
+        self.assertEqual(client_ip("10.0.0.5", "6.6.6.6, 198.51.100.7, 10.0.0.9", proxies), "198.51.100.7")
+        self.assertEqual(client_ip("10.0.0.5", "garbage", proxies), "10.0.0.5")
+        self.assertEqual(client_ip("10.0.0.5", None, proxies), "10.0.0.5")
+
+
+class HttpProxyTests(HttpTestCase):
+    server_options = {"trusted_proxies": ["127.0.0.1"], "rate_per_minute": 60, "burst": 2}
+
+    def test_users_behind_a_proxy_get_separate_budgets(self):
+        as_user = lambda ip: self.request("GET", "/health", headers={"X-Forwarded-For": ip})[0]
+        self.assertEqual([as_user("198.51.100.1") for _ in range(3)], [200, 200, 429])
+        self.assertEqual(as_user("198.51.100.2"), 200)  # a different user isn't locked out
+
+
+class HttpAnonymousBudgetTests(HttpTestCase):
+    server_options = {"rate_per_minute": 60, "burst": 3}
+
+    def test_anonymous_traffic_cannot_spend_the_authenticated_budget(self):
+        key = self.signup("alice")  # anonymous: 1 of 3
+        self.assertEqual([self.request("GET", "/health")[0] for _ in range(3)], [200, 200, 429])
+        self.assertEqual(self.request("POST", "/v1/accounts", {}, key=key)[0], 201)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows ACL check")
+class AdminKeyFileTests(unittest.TestCase):
+    def test_key_file_is_private_to_the_current_user(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db = os.path.join(tmp, "w.db")
+            path = write_bootstrap_admin_key(Wallet(db), db)
+            acl = subprocess.run(["icacls", path], capture_output=True, text=True).stdout
+            user = subprocess.run(["whoami"], capture_output=True, text=True).stdout.strip()
+            grants = [line for line in acl.splitlines()[:-2] if ":" in line.replace(path, "")]
+            self.assertEqual(len(grants), 1, acl)  # exactly one entry, and no inherited ones
+            self.assertIn(user.lower(), grants[0].lower())
+            with open(path) as f:
+                self.assertTrue(Wallet(db).authenticate(f.read().strip()))
 
 
 class HttpSignupLimitTests(HttpTestCase):
