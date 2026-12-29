@@ -2,11 +2,13 @@
 
 A wallet service. Accounts hold a balance in paise (integers only, so there are no rounding errors), and money moves between them. It uses only the Python 3.10+ standard library and SQLite, so there is nothing to install.
 
+This project was built and reviewed with Codex.
+
 ## Run it
 
 ```sh
 python server.py              # serves http://127.0.0.1:8000, data in ./wallet.db
-python -m unittest -v         # 55 tests, about 45s (most of it is the concurrency tests)
+python -m unittest -v         # 56 tests (about a minute; TLS test needs OpenSSL)
 ```
 
 On first start the server creates an admin client and writes its API key to `wallet.db.admin-key`, a file only you can read. The key is never printed, so it doesn't end up in logs.
@@ -23,11 +25,12 @@ BOB=$(curl -s -H "$J" -XPOST localhost:8000/v1/clients -d '{"name":"bob"}' | pyt
 
 curl -H "$J" -H "Authorization: Bearer $ALICE" -XPOST localhost:8000/v1/accounts -d '{"name":"Savings"}'
 curl -H "$J" -H "Authorization: Bearer $BOB"   -XPOST localhost:8000/v1/accounts -d '{}'
-# Use the account ids returned above (acc_...)
-curl -H "$J" -H "Authorization: Bearer $ADMIN" -XPOST localhost:8000/v1/accounts/acc_ALICE/deposits -d '{"amount":10000}'
+# Replace these placeholders with the real acc_... ids returned above.
+# Deposits are admin-only; transfers are initiated by the source account owner.
+curl -H "$J" -H "Authorization: Bearer $ADMIN" -XPOST localhost:8000/v1/accounts/ALICE_ACCOUNT_ID/deposits -d '{"amount":10000}'
 curl -H "$J" -H "Authorization: Bearer $ALICE" -H 'Idempotency-Key: pay-1' -XPOST localhost:8000/v1/transfers \
-     -d '{"from_account_id":"acc_ALICE","to_account_id":"acc_BOB","amount":2500}'
-curl -H "Authorization: Bearer $ALICE" localhost:8000/v1/accounts/acc_ALICE
+     -d '{"from_account_id":"ALICE_ACCOUNT_ID","to_account_id":"BOB_ACCOUNT_ID","amount":2500}'
+curl -H "Authorization: Bearer $ALICE" localhost:8000/v1/accounts/ALICE_ACCOUNT_ID
 ```
 
 ## API
@@ -84,6 +87,8 @@ Each account's `balance` column is a cached total of its entries, updated in the
 
 **Balances never go below zero.** Writes run in a single `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock, so they happen one at a time. The code checks every leg of a transaction before it writes anything. A `CHECK` constraint on the table backs that up: when I removed the code check in a test, the database still refused the negative balance.
 
+**Scheduled reconciliation.** At startup and every hour, the service checks that cached balances match ledger entries and that transactions still balance. A mismatch is written as a critical structured log event (`ledger_reconciliation_failed`) with the report, so host log monitoring can alert an operator. Set `WALLET_RECONCILE_INTERVAL_SECONDS` to change the interval.
+
 **Reversals instead of edits.** Nothing is ever changed or deleted, and mistakes are undone with an opposite transaction. A transaction can be reversed at most once; a `UNIQUE` constraint on `reverses_id` enforces this. A reversal can't itself be reversed. A reversal is refused if the money has already been spent.
 
 **Authorization.**
@@ -131,6 +136,7 @@ Each account's `balance` column is a cached total of its entries, updated in the
 | `SIGNUPS_PER_HOUR` | `20` | Per IP. |
 | `MAX_WORKERS`, `MAX_CONNECTIONS_PER_IP` | `64`, `16` | |
 | `CONNECTION_DEADLINE_SECONDS` | `30` | |
+| `WALLET_RECONCILE_INTERVAL_SECONDS` | `3600` | Seconds between ledger checks; the first check runs at startup. |
 | `TRUSTED_PROXIES` | (none) | IPs or CIDR ranges of your reverse proxies, comma-separated. These are exempt from the per-IP connection cap, and their `X-Forwarded-For` header is trusted. |
 
 ```sh
@@ -141,7 +147,7 @@ python server.py backup backups/wallet-copy.db # consistent copy, safe while the
 
 ## How I checked it
 
-- **55 tests:**
+- **56 tests:**
   - The two the brief asks for: a transfer that works and a transfer that's refused.
   - Authorization rules.
   - The double-entry invariants, including detecting a balance edited outside the API.
@@ -171,6 +177,6 @@ These are infrastructure jobs, not code. I left them out on purpose, because the
 - **Key management.** Keys can be revoked, and rotated by revoking one and creating another. They don't expire, though, and have no scopes. A real system would use OAuth, or keys with scopes and expiry.
 - **Edge protection.** Per-IP limits don't stop an attack spread across many IP addresses. That needs a CDN or load balancer in front.
 
-## What I'd change
+## What I'd change next
 
-The balance cache and the ledger can drift apart if someone edits the database by hand. Reconciliation detects that, but only when someone runs it. I'd run reconciliation on a schedule and alert on any mismatch. When moving to Postgres, I'd also make `balance` derived (a materialized total per account, updated only by the ledger), so no code path can ever write it directly.
+When moving to Postgres, I'd make `balance` a derived total updated only by the ledger, so no code path can write it directly. The scheduled check reports manual edits and other drift through critical logs; a production deployment should route those logs into an alerting system.

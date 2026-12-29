@@ -706,6 +706,10 @@ class Wallet:
     def reconcile(self, actor):
         """Check the ledger's invariants from one consistent snapshot. Admin only."""
         _require_admin(actor)
+        return self._reconcile_invariants()
+
+    def _reconcile_invariants(self):
+        """Internal reconciliation entry point for trusted maintenance tasks."""
         with self._transaction("DEFERRED") as conn:
             mismatched = conn.execute(
                 """SELECT a.id, a.balance, COALESCE(SUM(e.amount), 0) AS entries_total

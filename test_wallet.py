@@ -16,7 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 
-from server import RateLimiter, client_ip, make_server, parse_networks, write_bootstrap_admin_key
+from server import RateLimiter, _reconcile_loop, client_ip, make_server, parse_networks, write_bootstrap_admin_key
 from wallet import IDEMPOTENCY_TTL_SECONDS, MAX_BALANCE, Wallet, WalletError
 
 
@@ -458,6 +458,28 @@ class RateLimiterTests(unittest.TestCase):
         clock.now += 1  # one token refills per second at 60/min
         self.assertTrue(limiter.allow("x")[0])
         self.assertFalse(limiter.allow("x")[0])
+
+
+class ReconciliationLoopTests(unittest.TestCase):
+    def test_mismatch_emits_critical_alert(self):
+        class BrokenLedger:
+            def _reconcile_invariants(self):
+                return {
+                    "ok": False,
+                    "accounts_not_matching_entries": [{"id": "acc_example", "balance": 3, "entries_total": 2}],
+                }
+
+        class StopAfterFirstCheck:
+            def is_set(self):
+                return False
+
+            def wait(self, _interval):
+                return True
+
+        with self.assertLogs("wallet.access", level="CRITICAL") as captured:
+            _reconcile_loop(BrokenLedger(), StopAfterFirstCheck(), interval=3600)
+        self.assertIn("ledger_reconciliation_failed", captured.output[0])
+        self.assertIn("acc_example", captured.output[0])
 
 
 class HttpTestCase(unittest.TestCase):

@@ -512,6 +512,21 @@ def _purge_loop(wallet, stop, interval=3600):
             access_log.exception("idempotency purge failed")
 
 
+def _reconcile_loop(wallet, stop, interval=3600):
+    """Check ledger invariants at startup and on a schedule; alert through logs."""
+    while not stop.is_set():
+        try:
+            report = wallet._reconcile_invariants()
+            if report["ok"]:
+                access_log.info(json.dumps({"event": "ledger_reconciliation_ok", "report": report}))
+            else:
+                access_log.critical(json.dumps({"event": "ledger_reconciliation_failed", "report": report}))
+        except Exception:
+            access_log.exception("ledger reconciliation failed to run")
+        if stop.wait(interval):
+            break
+
+
 def write_bootstrap_admin_key(wallet, db_path):
     """Create the first admin and put its key in a new owner-only file.
 
@@ -632,6 +647,7 @@ def _create_private_file_windows(path):
 
 def serve(db_path):
     env = os.environ
+    reconcile_interval = max(1, int(env.get("WALLET_RECONCILE_INTERVAL_SECONDS", "3600")))
     server = make_server(
         db_path,
         host=env.get("HOST", "127.0.0.1"),
@@ -663,6 +679,7 @@ def serve(db_path):
 
     stop = threading.Event()
     threading.Thread(target=_purge_loop, args=(wallet, stop), daemon=True).start()
+    threading.Thread(target=_reconcile_loop, args=(wallet, stop, reconcile_interval), daemon=True).start()
     host, port = server.server_address[:2]
     scheme = "https" if env.get("TLS_CERT_FILE") else "http"
     print(f"wallet API on {scheme}://{host}:{port}  (data in {db_path})", flush=True)
